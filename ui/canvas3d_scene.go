@@ -89,7 +89,8 @@ type Light struct {
 }
 
 // Line3D is a line in a scene, of the width in logical pixels (0 is 1),
-// hidden by what is in front of it
+// hidden by what is in front of it. Where lines lie on each other, the
+// wider one is seen: the axes of AddAxes over the lines of AddGrid.
 type Line3D struct {
 	A, B  Vec3
 	Color color.RGBA

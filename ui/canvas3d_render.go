@@ -32,6 +32,7 @@ type Renderer3D struct {
 	Workers int
 
 	w, h  int // the size of the buffers, in samples
+	ss    int // the samples of a pixel along each side
 	color []uint8
 	depth []float32
 	fill  [4]uint8 // the background, premultiplied: the buffers are cleared to it
@@ -214,6 +215,7 @@ func (r *Renderer3D) Render(cnv *Canvas, x, y, w, h int, scene *Scene3D, cam Cam
 		return
 	}
 	if k := min(r.PixelSize, 8); k > 1 {
+		r.ss = 1
 		r.draw((pw+k-1)/k, (ph+k-1)/k, float32(cnv.scale)/float32(k), scene, cam)
 		r.resolveCoarse(cnv, px, py, k, visible)
 		r.drawLabels(cnv, x, y, w, h, scene, cam)
@@ -224,6 +226,7 @@ func (r *Renderer3D) Render(cnv *Canvas, x, y, w, h int, scene *Scene3D, cam Cam
 		ss = 2
 	}
 	ss = min(ss, 4)
+	r.ss = ss
 	r.draw(pw*ss, ph*ss, float32(ss)*float32(cnv.scale), scene, cam)
 	r.resolve(cnv, px, py, ss, visible)
 	r.drawLabels(cnv, x, y, w, h, scene, cam)
@@ -801,7 +804,8 @@ func (r *Renderer3D) lineMat() int32 {
 
 // addLine adds the line between the corners as a band of two triangles
 // facing the viewer, width samples wide, a little nearer than it is: the
-// edges of a surface and the lines on it do not sink into it
+// edges of a surface and the lines on it do not sink into it, and of the
+// lines that coincide the wider one is seen
 func (r *Renderer3D) addLine(a, b clipVert, col [4]float32, width float32) {
 	for k := -1; k < len(r.cuts); k++ {
 		da, db := nearDist(&a), nearDist(&b)
@@ -827,13 +831,18 @@ func (r *Renderer3D) addLine(a, b clipVert, col [4]float32, width float32) {
 	nx, ny := -dy/l*hw, dx/l*hw
 	// The ends lengthened by half the width: the lines of a wireframe meet
 	ex, ey := dx/l*hw, dy/l*hw
+	ext := hw / l // the lengthening, of the line's length
 	mi := r.lineMat()
 	base := int32(len(r.verts))
+	// Of the lines that lie on each other, the wider one is in front: the
+	// axes over the grid. A sample of width a little nearer, well over the
+	// rounding of the depth, up to a width of 16 samples.
+	shift := 2e-3 + 1e-4*min(width, 16)
 	bias := func(v rVertex) rVertex {
 		if r.persp {
-			v.key *= 1 + 2e-3
+			v.key *= 1 + shift
 		} else {
-			v.key -= 2e-3
+			v.key -= shift
 		}
 		v.a = [nAttrs]float32{}
 		for k := 0; k < 4; k++ {
@@ -842,9 +851,17 @@ func (r *Renderer3D) addLine(a, b clipVert, col [4]float32, width float32) {
 		return v
 	}
 	for _, c := range [4][3]float32{{-1, 1, 0}, {-1, -1, 0}, {1, -1, 1}, {1, 1, 1}} {
-		v := pa
+		v, o := pa, pb
 		if c[2] == 1 {
-			v = pb
+			v, o = pb, pa
+		}
+		// The depth goes on with the end: kept at the end's, the band would
+		// lean away from the line, the more the shorter it is, and lines
+		// lying on each other would be in front by their lengths, not their
+		// widths. Not past where 1/w would be 0.
+		if iw := v.iw + (v.iw-o.iw)*ext; iw > 0 {
+			v.key += (v.key - o.key) * ext
+			v.iw = iw
 		}
 		v.x += nx*c[1] + ex*c[0]
 		v.y += ny*c[1] + ey*c[0]
@@ -881,7 +898,10 @@ func (r *Renderer3D) addPoint(cv clipVert, p Point3D, px float32) {
 // rasterize draws the triangles and the points into the buffers: the rows
 // in bands, the bands on the workers
 func (r *Renderer3D) rasterize() {
-	bandH := max(16, r.h/(r.workers()*4))
+	// A band is whole rows of pixels: the light of a pixel is the same
+	// whichever worker draws it
+	ss := max(1, r.ss)
+	bandH := (max(16, r.h/(r.workers()*4)) + ss - 1) / ss * ss
 	bands := (r.h + bandH - 1) / bandH
 	var next int32 = -1
 	var wg sync.WaitGroup
@@ -889,6 +909,7 @@ func (r *Renderer3D) rasterize() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var lc lightCache
 			for {
 				b := int(atomic.AddInt32(&next, 1))
 				if b >= bands {
@@ -902,7 +923,7 @@ func (r *Renderer3D) rasterize() {
 				// drawn as they come.
 				for i := range r.tris {
 					if t := &r.tris[i]; t.y1 >= y0 && t.y0 <= y1 && r.mats[t.mat].tex == nil {
-						r.rasterTri(t, y0, y1, rasterDepth)
+						r.rasterTri(t, y0, y1, rasterDepth, nil)
 					}
 				}
 				for i := range r.tris {
@@ -911,7 +932,7 @@ func (r *Renderer3D) rasterize() {
 						if r.mats[t.mat].tex != nil {
 							mode = rasterOpaque
 						}
-						r.rasterTri(t, y0, y1, mode)
+						r.rasterTri(t, y0, y1, mode, &lc)
 					}
 				}
 				for i := range r.points {
@@ -919,7 +940,7 @@ func (r *Renderer3D) rasterize() {
 				}
 				for i := range r.trans {
 					if t := &r.trans[i]; t.y1 >= y0 && t.y0 <= y1 {
-						r.rasterTri(t, y0, y1, rasterBlend)
+						r.rasterTri(t, y0, y1, rasterBlend, &lc)
 					}
 				}
 			}
@@ -957,9 +978,37 @@ const (
 	rasterBlend
 )
 
+// lightCache keeps, for the pixels of a row of them, the light of the
+// triangle being drawn: with several samples a pixel, a surface is lit
+// once a pixel and its samples share it. One per worker of rasterize.
+type lightCache struct {
+	cells []lightCell
+	stamp uint32 // a cell is of the current row of pixels when it has it
+}
+
+// lightCell is the light of a pixel: the color is base*d + s
+type lightCell struct {
+	d, s  [3]float32
+	stamp uint32
+}
+
+// next makes the cells of a new row of pixels, n of them
+func (lc *lightCache) next(n int) {
+	if cap(lc.cells) < n {
+		lc.cells = make([]lightCell, n)
+	}
+	lc.cells = lc.cells[:n]
+	lc.stamp++
+	if lc.stamp == 0 {
+		// Wrapped: the old stamps could match again
+		clear(lc.cells[:cap(lc.cells)])
+		lc.stamp = 1
+	}
+}
+
 // rasterTri fills the samples of the triangle within the rows y0..y1 in
-// the pass mode
-func (r *Renderer3D) rasterTri(t *rTri, y0, y1 int32, mode int) {
+// the pass mode; lc is the worker's light of the pixels
+func (r *Renderer3D) rasterTri(t *rTri, y0, y1 int32, mode int, lc *lightCache) {
 	blend := mode == rasterBlend
 	a, b, c := &r.verts[t.v[0]], &r.verts[t.v[1]], &r.verts[t.v[2]]
 	area := (b.x-a.x)*(c.y-a.y) - (b.y-a.y)*(c.x-a.x)
@@ -974,23 +1023,42 @@ func (r *Renderer3D) rasterTri(t *rTri, y0, y1 int32, mode int) {
 	e0dx := -(c.y - b.y) * inv
 	e1dx := -(a.y - c.y) * inv
 	e2dx := -(b.y - a.y) * inv
-	fx0 := float32(t.x0) + 0.5
+	// And along y
+	e0dy := (c.x - b.x) * inv
+	e1dy := (a.x - c.x) * inv
+	e2dy := (b.x - a.x) * inv
+	// The functions at the middle of the sample (0, 0)
+	w0o := (e0dy*(0.5-b.y) + e0dx*(0.5-b.x))
+	w1o := (e1dy*(0.5-c.y) + e1dx*(0.5-c.x))
+	w2o := (e2dy*(0.5-a.y) + e2dx*(0.5-a.x))
+	// The light once a pixel: with several samples, of a lit surface
+	ss := int32(max(1, r.ss))
+	perPixel := ss > 1 && mode != rasterDepth && !m.unlit && lc != nil
+	half := float32(ss) / 2
+	pixRow := int32(-1)
+	span := newEdgeSpan(t.x0, t.x1, e0dx, e1dx, e2dx)
+	px0 := t.x0 / ss
 	var attrs [nAttrs]float32
 	for y := ys; y <= ye; y++ {
-		fy := float32(y) + 0.5
-		w0 := ((c.x-b.x)*(fy-b.y) - (c.y-b.y)*(fx0-b.x)) * inv
-		w1 := ((a.x-c.x)*(fy-c.y) - (a.y-c.y)*(fx0-c.x)) * inv
-		w2 := ((b.x-a.x)*(fy-a.y) - (b.y-a.y)*(fx0-a.x)) * inv
+		fy := float32(y)
+		r0, r1, r2 := w0o+e0dy*fy, w1o+e1dy*fy, w2o+e2dy*fy
+		// The samples of the row inside all three edges: from the edge
+		// functions, a sample wider on each side, each sample then tested
+		xs, xe, ok := span.row(r0, r1, r2)
+		if !ok {
+			continue
+		}
+		if perPixel && y/ss != pixRow {
+			pixRow = y / ss
+			lc.next(int(t.x1/ss - px0 + 1))
+		}
 		row := int(y) * r.w
-		inside := false
-		for x := t.x0; x <= t.x1; x, w0, w1, w2 = x+1, w0+e0dx, w1+e1dx, w2+e2dx {
+		for x := xs; x <= xe; x++ {
+			fx := float32(x)
+			w0, w1, w2 := r0+e0dx*fx, r1+e1dx*fx, r2+e2dx*fx
 			if w0 < 0 || w1 < 0 || w2 < 0 {
-				if inside {
-					break // a triangle is convex: past it on this row
-				}
 				continue
 			}
-			inside = true
 			key := w0*a.key + w1*b.key + w2*c.key
 			idx := row + int(x)
 			if mode == rasterSeen {
@@ -1007,9 +1075,11 @@ func (r *Renderer3D) rasterTri(t *rTri, y0, y1 int32, mode int) {
 				r.depth[idx] = key
 				continue
 			}
-			iw := w0*a.iw + w1*b.iw + w2*c.iw
-			k := 1 / iw
 			cr, cg, cb, ca := m.base[0], m.base[1], m.base[2], m.base[3]
+			var k float32
+			if m.needVC || m.tex != nil || (!m.unlit && !perPixel) {
+				k = 1 / (w0*a.iw + w1*b.iw + w2*c.iw)
+			}
 			if m.needVC {
 				for j := attrCol; j < attrCol+4; j++ {
 					attrs[j] = (w0*a.a[j] + w1*b.a[j] + w2*c.a[j]) * k
@@ -1026,15 +1096,29 @@ func (r *Renderer3D) rasterTri(t *rTri, y0, y1 int32, mode int) {
 				continue
 			}
 			if !m.unlit {
-				for j := attrN; j < attrN+3; j++ {
-					attrs[j] = (w0*a.a[j] + w1*b.a[j] + w2*c.a[j]) * k
-				}
-				if m.needPos {
-					for j := attrPos; j < attrPos+3; j++ {
-						attrs[j] = (w0*a.a[j] + w1*b.a[j] + w2*c.a[j]) * k
+				var lit lightCell
+				l := &lit
+				if perPixel {
+					l = &lc.cells[x/ss-px0]
+					if l.stamp != lc.stamp {
+						// Lit at the middle of the pixel when it is inside
+						// the triangle, else at this sample, the first of the
+						// pixel the triangle has
+						mx, my := float32(x/ss*ss)+half-0.5, float32(pixRow*ss)+half-0.5
+						m0, m1, m2 := r0+e0dy*(my-fy)+e0dx*mx, r1+e1dy*(my-fy)+e1dx*mx, r2+e2dy*(my-fy)+e2dx*mx
+						if m0 < 0 || m1 < 0 || m2 < 0 {
+							m0, m1, m2 = w0, w1, w2
+						}
+						r.lightAt(m, &attrs, a, b, c, m0, m1, m2)
+						r.light(m, &attrs, t.flip, l)
+						l.stamp = lc.stamp
 					}
+				} else {
+					r.lightAtK(m, &attrs, a, b, c, w0, w1, w2, k)
+					r.light(m, &attrs, t.flip, l)
 				}
-				cr, cg, cb = r.shade(m, &attrs, t.flip, cr, cg, cb)
+				d, s := &l.d, &l.s
+				cr, cg, cb = cr*d[0]+s[0], cg*d[1]+s[1], cb*d[2]+s[2]
 			}
 			p := r.color[idx*4 : idx*4+4 : idx*4+4]
 			if ca >= 1 && !blend {
@@ -1055,6 +1139,99 @@ func (r *Renderer3D) rasterTri(t *rTri, y0, y1 int32, mode int) {
 	}
 }
 
+// edgeSpan finds the samples of a row inside the three edges of a
+// triangle, whose functions along the row are r + e*x
+type edgeSpan struct {
+	x0, x1 float32 // the box
+	// For each edge: the sign of e, and -1/e
+	sign [3]int8
+	ie   [3]float32
+	bad  bool // a NaN step: the whole box is tested
+}
+
+func newEdgeSpan(x0, x1 int32, e0, e1, e2 float32) edgeSpan {
+	sp := edgeSpan{x0: float32(x0), x1: float32(x1)}
+	for i, e := range [3]float32{e0, e1, e2} {
+		switch {
+		case e > 0:
+			sp.sign[i] = 1
+		case e < 0:
+			sp.sign[i] = -1
+		case e != e:
+			sp.bad = true
+		}
+		sp.ie[i] = -1 / e
+	}
+	return sp
+}
+
+// edge narrows lo..hi to where the function of the edge i, rv at x = 0,
+// may be at least 0
+func (sp *edgeSpan) edge(i int, rv, lo, hi float32) (float32, float32, bool) {
+	switch sp.sign[i] {
+	case 1:
+		// From the point where rv + e*x is 0 on
+		if b := rv*sp.ie[i] - 1; b > lo {
+			lo = b
+		}
+	case -1:
+		if b := rv*sp.ie[i] + 1; b < hi {
+			hi = b
+		}
+	default:
+		return lo, hi, rv >= 0
+	}
+	return lo, hi, true
+}
+
+// row is the samples of the box where the functions of the edges, at r0,
+// r1, r2 at x = 0, may all be at least 0: a sample wider on each side for
+// the rounding; ok is false when there are none
+func (sp *edgeSpan) row(r0, r1, r2 float32) (xs, xe int32, ok bool) {
+	lo, hi := sp.x0, sp.x1
+	if sp.bad {
+		return int32(lo), int32(hi), true
+	}
+	lo, hi, ok = sp.edge(0, r0, lo, hi)
+	if ok {
+		lo, hi, ok = sp.edge(1, r1, lo, hi)
+	}
+	if ok {
+		lo, hi, ok = sp.edge(2, r2, lo, hi)
+	}
+	if !ok {
+		return 0, 0, false
+	}
+	// A NaN bound is not taken: the comparisons above are false with it.
+	// The box is at 0 or right of it: truncating is the floor.
+	if lo > hi {
+		return 0, 0, false
+	}
+	xs, xe = int32(lo), int32(hi)
+	if float32(xe) < hi {
+		xe++
+	}
+	return xs, xe, true
+}
+
+// lightAt puts into at the normal and, when the material needs it, the
+// position of the point of the barycentric coordinates w0, w1, w2
+func (r *Renderer3D) lightAt(m *rMat, at *[nAttrs]float32, a, b, c *rVertex, w0, w1, w2 float32) {
+	r.lightAtK(m, at, a, b, c, w0, w1, w2, 1/(w0*a.iw+w1*b.iw+w2*c.iw))
+}
+
+// lightAtK is lightAt with k, 1 over the interpolated 1/w, known
+func (r *Renderer3D) lightAtK(m *rMat, at *[nAttrs]float32, a, b, c *rVertex, w0, w1, w2, k float32) {
+	for j := attrN; j < attrN+3; j++ {
+		at[j] = (w0*a.a[j] + w1*b.a[j] + w2*c.a[j]) * k
+	}
+	if m.needPos {
+		for j := attrPos; j < attrPos+3; j++ {
+			at[j] = (w0*a.a[j] + w1*b.a[j] + w2*c.a[j]) * k
+		}
+	}
+}
+
 func to8(v float32) uint8 {
 	if v <= 0 {
 		return 0
@@ -1065,9 +1242,10 @@ func to8(v float32) uint8 {
 	return uint8(v*255 + 0.5)
 }
 
-// shade returns the color of the surface of the base color lit by the
-// lights at the point of the attributes
-func (r *Renderer3D) shade(m *rMat, at *[nAttrs]float32, flip bool, br, bg, bb float32) (float32, float32, float32) {
+// light returns the light of the lights on the surface at the point of the
+// attributes: the color of a base color there is base*d + s, the diffuse
+// part and the specular one
+func (r *Renderer3D) light(m *rMat, at *[nAttrs]float32, flip bool, out *lightCell) {
 	nx, ny, nz := at[attrN], at[attrN+1], at[attrN+2]
 	l := float32(math.Sqrt(float64(nx*nx + ny*ny + nz*nz)))
 	if l > 0 {
@@ -1077,8 +1255,17 @@ func (r *Renderer3D) shade(m *rMat, at *[nAttrs]float32, flip bool, br, bg, bb f
 		nx, ny, nz = -nx, -ny, -nz
 	}
 	amb := r.ambient
-	cr, cg, cb := br*amb, bg*amb, bb*amb
+	dr, dg, db := amb, amb, amb
+	var sr, sg, sb float32
 	px, py, pz := at[attrPos], at[attrPos+1], at[attrPos+2]
+	// The direction to the eye, for the highlights
+	vx, vy, vz := float32(0), float32(0), float32(1)
+	if m.spec > 0 && r.persp {
+		vl := float32(math.Sqrt(float64(px*px + py*py + pz*pz)))
+		if vl > 0 {
+			vx, vy, vz = -px/vl, -py/vl, -pz/vl
+		}
+	}
 	for i := range r.lights {
 		lt := &r.lights[i]
 		lx, ly, lz := lt.v[0], lt.v[1], lt.v[2]
@@ -1093,18 +1280,11 @@ func (r *Renderer3D) shade(m *rMat, at *[nAttrs]float32, flip bool, br, bg, bb f
 		if ndl <= 0 {
 			continue
 		}
-		cr += br * lt.col[0] * ndl
-		cg += bg * lt.col[1] * ndl
-		cb += bb * lt.col[2] * ndl
+		dr += lt.col[0] * ndl
+		dg += lt.col[1] * ndl
+		db += lt.col[2] * ndl
 		if m.spec > 0 {
 			// Blinn-Phong: the half way between the light and the eye
-			vx, vy, vz := float32(0), float32(0), float32(1)
-			if r.persp {
-				vl := float32(math.Sqrt(float64(px*px + py*py + pz*pz)))
-				if vl > 0 {
-					vx, vy, vz = -px/vl, -py/vl, -pz/vl
-				}
-			}
 			hx, hy, hz := lx+vx, ly+vy, lz+vz
 			hl := float32(math.Sqrt(float64(hx*hx + hy*hy + hz*hz)))
 			if hl > 0 {
@@ -1112,15 +1292,16 @@ func (r *Renderer3D) shade(m *rMat, at *[nAttrs]float32, flip bool, br, bg, bb f
 				if ndh > 0 {
 					// Schlick's approximation of ndh^shin: as bright and as
 					// wide, without a power
-					s := m.spec * ndh / (m.shin - m.shin*ndh + ndh)
-					cr += lt.col[0] * s
-					cg += lt.col[1] * s
-					cb += lt.col[2] * s
+					k := m.spec * ndh / (m.shin - m.shin*ndh + ndh)
+					sr += lt.col[0] * k
+					sg += lt.col[1] * k
+					sb += lt.col[2] * k
 				}
 			}
 		}
 	}
-	return cr, cg, cb
+	out.d = [3]float32{dr, dg, db}
+	out.s = [3]float32{sr, sg, sb}
 }
 
 // rasterPoint fills the samples of the round dot within the rows y0..y1
