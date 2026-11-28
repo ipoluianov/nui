@@ -158,13 +158,56 @@ func (c *Form) paintFrame(rgba *image.RGBA, scale float64) {
 	if partial {
 		r.partialFrames++
 	}
+	cover := c.topCover(scale)
 	for _, p := range parts {
-		fillPixels(rgba, p, r.bg)
+		// The window's background only where the top widget does not
+		// paint its own over it
+		rest, n := rectMinus(p, cover)
+		for _, q := range rest[:n] {
+			fillPixels(rgba, q, r.bg)
+		}
 		c.paintClipped(rgba, scale, p)
 	}
 	if partial && repaintCheck() != "" {
 		c.checkRepaint(rgba, scale, parts)
 	}
+}
+
+// topCover is the rectangle of pixels the form's top widget fills with
+// its opaque background before anything else is painted there (see
+// Widget.opaqueBackground), empty when it does not. Only at a scale of
+// whole pixels, where the pixels of a rectangle are exactly its scaled
+// bounds.
+func (c *Form) topCover(scale float64) image.Rectangle {
+	w := c.topWidget
+	if w == nil || paintCoveredBackgrounds || scale != math.Trunc(scale) || !w.opaqueBackground() {
+		return image.Rectangle{}
+	}
+	k := int(scale)
+	r := image.Rect(w.X()*k, w.Y()*k, (w.X()+w.Width())*k, (w.Y()+w.Height())*k)
+	return r.Intersect(image.Rect(0, 0, c.width*k, c.height*k))
+}
+
+// rectMinus returns the parts of r outside of cut: the first n of the 4
+// rectangles
+func rectMinus(r, cut image.Rectangle) (out [4]image.Rectangle, n int) {
+	cut = cut.Intersect(r)
+	if cut.Empty() {
+		out[0] = r
+		return out, 1
+	}
+	for _, q := range [4]image.Rectangle{
+		image.Rect(r.Min.X, r.Min.Y, r.Max.X, cut.Min.Y),
+		image.Rect(r.Min.X, cut.Max.Y, r.Max.X, r.Max.Y),
+		image.Rect(r.Min.X, cut.Min.Y, cut.Min.X, cut.Max.Y),
+		image.Rect(cut.Max.X, cut.Min.Y, r.Max.X, cut.Max.Y),
+	} {
+		if !q.Empty() {
+			out[n] = q
+			n++
+		}
+	}
+	return out, n
 }
 
 // fillPixels fills the rectangle of the image with the color

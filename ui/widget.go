@@ -1826,10 +1826,50 @@ func (c *Widget) findWidgetAt(x, y int) Widgeter {
 	//return c
 }
 
+// paintCoveredBackgrounds paints the backgrounds covered by an opaque child
+// too (coveredByChild, Form.topCover): for the tests, which compare the
+// frames painted with and without
+var paintCoveredBackgrounds = false
+
+// opaqueBackground reports whether the widget's paint starts by filling
+// the whole of it with an opaque color, its background (see ProcessPaint):
+// what was painted where it is before is not seen
+func (c *Widget) opaqueBackground() bool {
+	if !c.visible || c.w <= 0 || c.h <= 0 || !c.GetPropBool("autofillbackground", false) {
+		return false
+	}
+	if c.backgroundColor == nil {
+		// The theme's, as BackgroundColor gives it
+		return themeBackgroundOpaque(&currentPalette, c.Role())
+	}
+	_, _, _, a := c.backgroundColor.RGBA()
+	return a == 0xFFFF
+}
+
+// coveredByChild reports whether a child of the widget fills all of it
+// with an opaque background (see opaqueBackground), so the widget's own
+// background is not seen. Only at a scale of whole pixels: at a fractional
+// one the child's pixels may end a pixel short of the widget's.
+func (c *Widget) coveredByChild(cnv *Canvas) bool {
+	if paintCoveredBackgrounds || cnv.scale != math.Trunc(cnv.scale) || cnv.state.hasXf {
+		return false
+	}
+	if vw, vh := c.viewportSize(); vw < c.w || vh < c.h {
+		return false // the scroll bars are painted over the background
+	}
+	for _, w := range c.widgets {
+		x, y := w.X()-c.scrollX, w.Y()-c.scrollY
+		if x <= 0 && y <= 0 && x+w.Width() >= c.w && y+w.Height() >= c.h && w.opaqueBackground() {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Widget) ProcessPaint(cnv *Canvas) {
-	// Draw the background color if set
+	// Draw the background color if set, unless a child covers it
 	autoFillBackground := c.GetPropBool("autofillbackground", false)
-	if autoFillBackground {
+	if autoFillBackground && !c.coveredByChild(cnv) {
 		backgroundColor := c.BackgroundColor()
 		_, _, _, a := backgroundColor.RGBA()
 		if a > 0 {

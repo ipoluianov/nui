@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/binary"
 	"image"
 	"image/color"
 	"math"
@@ -352,6 +353,7 @@ func mix8(d, s, k uint32) uint8 {
 
 // blendGrayRow blends the color over the pixels by their coverage
 func blendGrayRow(px, cover []uint8, r, g, b, a uint32) {
+	rb, ga := r|b<<16, g|255<<16
 	for i, c := range cover {
 		if c == 0 {
 			continue
@@ -365,10 +367,8 @@ func blendGrayRow(px, cover []uint8, r, g, b, a uint32) {
 			d[0], d[1], d[2], d[3] = uint8(r), uint8(g), uint8(b), 255
 			continue
 		}
-		d[0], d[1], d[2] = mix8(uint32(d[0]), r, k), mix8(uint32(d[1]), g, k), mix8(uint32(d[2]), b, k)
-		if d[3] != 255 {
-			d[3] = mix8(uint32(d[3]), 255, k)
-		}
+		// mix8 on each byte, two at a time (see mixPixel)
+		binary.LittleEndian.PutUint32(d, mixPixel(binary.LittleEndian.Uint32(d), rb, ga, k))
 	}
 }
 

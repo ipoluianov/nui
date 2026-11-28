@@ -281,6 +281,22 @@ func themeBackground(p *ThemePalette, elevation int, role string) color.RGBA {
 	return shadeByElevation(p.Window, p.WindowText, p.Base, elevation)
 }
 
+// themeBackgroundOpaque reports whether themeBackground of the role is
+// opaque at any elevation: the colors it mixes are (a mix of two opaque
+// colors is opaque). Without the elevation, which takes a walk over the
+// parents.
+func themeBackgroundOpaque(p *ThemePalette, role string) bool {
+	switch role {
+	case "primary", "secondary":
+		return p.Highlight.A == 255 && p.HighlightedText.A == 255
+	case "base":
+		return p.Base.A == 255 && p.Text.A == 255 && p.Window.A == 255
+	case "popup":
+		return p.PopupBase.A == 255 && p.Text.A == 255 && p.Window.A == 255
+	}
+	return p.Window.A == 255 && p.WindowText.A == 255 && p.Base.A == 255
+}
+
 // shadeByElevation moves background towards text for a positive elevation
 // and towards sunken (fully at -3) for a negative one.
 func shadeByElevation(background, text, sunken color.RGBA, elevation int) color.RGBA {

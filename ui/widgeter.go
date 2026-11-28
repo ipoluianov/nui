@@ -59,6 +59,7 @@ type Widgeter interface {
 	ClearFocus()
 
 	ProcessPaint(cnv *Canvas)
+	opaqueBackground() bool
 	ProcessMouseDown(button MouseButton, x int, y int, mods KeyModifiers) bool
 	ProcessMouseUp(button MouseButton, x int, y int, mods KeyModifiers, onlyForWidgetId string) bool
 	ProcessMouseMove(x int, y int, mods KeyModifiers) bool

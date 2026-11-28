@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/binary"
 	"image"
 	"image/color"
 	"math"
@@ -31,6 +32,9 @@ type HeatmapSeries struct {
 	hexPts   func() []ChartPoint
 	// gridRange is the range of the values of the grid, found by SetGrid
 	gridRange [2]float64
+	// rasterImg and rasterCols are kept for the next paint of the raster
+	rasterImg  *image.RGBA
+	rasterCols []int
 }
 
 // NewHeatmapSeries makes a heat map of the name
@@ -243,20 +247,32 @@ func (s *HeatmapSeries) drawRaster(cnv *Canvas, v *ChartViewport, lo, hi float64
 	if w <= 0 || h <= 0 {
 		return
 	}
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	// The image and the columns of the last paint, of a big grid as big as
+	// the plot: not made again for every frame
+	img := s.rasterImg
+	if img == nil || img.Rect.Dx() != w || img.Rect.Dy() != h {
+		img = image.NewRGBA(image.Rect(0, 0, w, h))
+		s.rasterImg = img
+	} else {
+		clear(img.Pix)
+	}
 	rows, cols := len(s.grid), s.cols()
 	dx, dy := (s.x1-s.x0)/float64(cols), (s.y1-s.y0)/float64(rows)
-	colIdx := make([]int, w)
+	if cap(s.rasterCols) < w {
+		s.rasterCols = make([]int, w)
+	}
+	colIdx := s.rasterCols[:w]
 	for px := 0; px < w; px++ {
 		x := v.DataX(v.X + (float64(px)+0.5)/scale)
 		colIdx[px] = int(math.Floor((x - s.x0) / dx))
 	}
 	// The colors of the scale in 256 steps, premultiplied
-	var lut [256][4]uint8
+	// (the bytes of a pixel, R the low one, written at once)
+	var lut [256]uint32
 	for i := range lut {
 		col := ColorScale(pal, float64(i)/255)
 		a := uint32(col.A)
-		lut[i] = [4]uint8{uint8(uint32(col.R) * a / 255), uint8(uint32(col.G) * a / 255), uint8(uint32(col.B) * a / 255), col.A}
+		lut[i] = uint32(col.R)*a/255 | (uint32(col.G)*a/255)<<8 | (uint32(col.B)*a/255)<<16 | a<<24
 	}
 	k := 255 / (hi - lo)
 	for py := 0; py < h; py++ {
@@ -282,7 +298,7 @@ func (s *HeatmapSeries) drawRaster(cnv *Canvas, v *ChartViewport, lo, hi float64
 			} else if t > 0 {
 				idx = int(t + 0.5)
 			}
-			copy(line[px*4:px*4+4], lut[idx][:])
+			binary.LittleEndian.PutUint32(line[px*4:px*4+4], lut[idx])
 		}
 	}
 	cnv.drawPixels(v.X, v.Y, img)

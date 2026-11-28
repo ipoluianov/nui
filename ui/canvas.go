@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/binary"
 	"image"
 	"image/color"
 	"image/draw"
@@ -376,12 +377,8 @@ func (c *Canvas) mixPixelAt(i int, r, g, b, alpha uint32) {
 		pix[0], pix[1], pix[2] = mixLinear(uint32(pix[0]), r, alpha), mixLinear(uint32(pix[1]), g, alpha), mixLinear(uint32(pix[2]), b, alpha)
 		return
 	}
-	pix[0] = blend8(uint32(pix[0]), r, alpha)
-	pix[1] = blend8(uint32(pix[1]), g, alpha)
-	pix[2] = blend8(uint32(pix[2]), b, alpha)
-	if pix[3] != 255 {
-		pix[3] = blend8(uint32(pix[3]), 255, alpha)
-	}
+	// blend8 on each byte, two at a time (see mixPixel)
+	binary.LittleEndian.PutUint32(pix, mixPixel(binary.LittleEndian.Uint32(pix), r|b<<16, g|255<<16, alpha))
 }
 
 // DrawLine draws the line of the logical width from (x1, y1) to (x2, y2). A
@@ -1137,23 +1134,12 @@ func (c *Canvas) fillRectPixels(x int, y int, width int, height int, colr color.
 			}
 			return
 		}
-		// blend8 with the source's part computed once
-		sr, sg, sb, ia := r*alpha+128, g*alpha+128, b*alpha+128, 255-alpha
+		// blend8 on the four bytes at once, the source's part computed
+		// once (see rowBlend)
+		k := newRowBlend(r, g, b, alpha)
 		for yy := y; yy < y+height; yy++ {
 			offset := c.rgba.PixOffset(x, yy)
-			row := c.rgba.Pix[offset : offset+width*4 : offset+width*4]
-			for i := 0; i < len(row); i += 4 {
-				px := row[i : i+4 : i+4]
-				v := sr + uint32(px[0])*ia
-				px[0] = uint8((v + v>>8) >> 8)
-				v = sg + uint32(px[1])*ia
-				px[1] = uint8((v + v>>8) >> 8)
-				v = sb + uint32(px[2])*ia
-				px[2] = uint8((v + v>>8) >> 8)
-				if px[3] != 255 {
-					px[3] = blend8(uint32(px[3]), 255, alpha)
-				}
-			}
+			k.over(c.rgba.Pix[offset : offset+width*4 : offset+width*4])
 		}
 	}
 }

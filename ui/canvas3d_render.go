@@ -47,6 +47,7 @@ type Renderer3D struct {
 	tex    map[image.Image]*rTexture
 	// The buffers of sorting the translucent triangles, kept between frames
 	order    []transOrder
+	orderTmp []transOrder // sortTranslucent's second buffer
 	transBuf []rTri
 
 	// The cutting planes of the object being added, in its coordinates:
@@ -388,18 +389,72 @@ func (r *Renderer3D) sortTranslucent() {
 	for i := range r.trans {
 		order = append(order, transOrder{r.trans[i].sortKey, int32(i)})
 	}
-	slices.SortFunc(order, func(a, b transOrder) int {
-		if c := cmp.Compare(b.key, a.key); c != 0 {
-			return c
+	if n < 512 {
+		slices.SortFunc(order, func(a, b transOrder) int {
+			if c := cmp.Compare(b.key, a.key); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.i, b.i)
+		})
+	} else {
+		r.orderTmp = slices.Grow(r.orderTmp[:0], n)[:n]
+		// The buffers swapped when the sorted pairs are in the second one:
+		// the two never share an array
+		if sorted := radixSortFar(order, r.orderTmp); &sorted[0] != &order[0] {
+			r.orderTmp, order = order, sorted
 		}
-		return cmp.Compare(a.i, b.i)
-	})
+	}
 	sorted := slices.Grow(r.transBuf[:0], n)
 	for _, o := range order {
 		sorted = append(sorted, r.trans[o.i])
 	}
 	r.order = order
 	r.trans, r.transBuf = sorted, r.trans
+}
+
+// radixSortFar sorts the pairs as sortTranslucent's comparison does: by
+// the key from the largest, those of equal keys in the order they are in
+// (the sort is stable), a NaN key after all the others, -0 as 0. Four
+// passes over the bytes of the key, between order and tmp, of the same
+// length: it returns the one sorted.
+func radixSortFar(order, tmp []transOrder) []transOrder {
+	// The keys as unsigned numbers in the order wanted: the float's
+	// order made unsigned, and reversed
+	far := func(k float32) uint32 {
+		if k != k {
+			return math.MaxUint32 // NaN: last
+		}
+		if k == 0 {
+			k = 0 // -0 as 0
+		}
+		b := math.Float32bits(k)
+		if b&0x80000000 != 0 {
+			b = ^b
+		} else {
+			b |= 0x80000000
+		}
+		return ^b
+	}
+	src, dst := order, tmp
+	for shift := uint(0); shift < 32; shift += 8 {
+		var count [257]int
+		for _, o := range src {
+			count[(far(o.key)>>shift)&0xFF+1]++
+		}
+		if count[(far(src[0].key)>>shift)&0xFF+1] == len(src) {
+			continue // every key has this byte: the pass changes nothing
+		}
+		for i := 1; i < 257; i++ {
+			count[i] += count[i-1]
+		}
+		for _, o := range src {
+			d := (far(o.key) >> shift) & 0xFF
+			dst[count[d]] = o
+			count[d]++
+		}
+		src, dst = dst, src
+	}
+	return src
 }
 
 func (r *Renderer3D) hasPointLights() bool {

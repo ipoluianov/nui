@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/binary"
 	"image"
 	"image/color"
 	"image/draw"
@@ -225,13 +226,35 @@ func (c *Canvas) fillRasterized(ras *rasterizer, b, clip image.Rectangle, col co
 func (c *Canvas) fillMask(mask *image.Alpha, b, clip image.Rectangle, col color.Color) {
 	r, g, bl, a := straightRGBA8(col)
 	clip = clip.Intersect(b)
+	if c.state.linear {
+		for y := clip.Min.Y; y < clip.Max.Y; y++ {
+			offset := c.rgba.PixOffset(clip.Min.X, y)
+			row := mask.Pix[(y-b.Min.Y)*mask.Stride:]
+			for xx, m := range row[clip.Min.X-b.Min.X : clip.Max.X-b.Min.X] {
+				if m != 0 {
+					c.mixPixelAt(offset+xx*4, r, g, bl, (a*uint32(m)+127)/255)
+				}
+			}
+		}
+		return
+	}
+	// As mixPixelAt, the pixels of the row at hand
+	rb, ga := r|bl<<16, g|255<<16
 	for y := clip.Min.Y; y < clip.Max.Y; y++ {
 		offset := c.rgba.PixOffset(clip.Min.X, y)
-		row := mask.Pix[(y-b.Min.Y)*mask.Stride:]
-		for xx, m := range row[clip.Min.X-b.Min.X : clip.Max.X-b.Min.X] {
-			if m != 0 {
-				c.mixPixelAt(offset+xx*4, r, g, bl, (a*uint32(m)+127)/255)
+		row := mask.Pix[(y-b.Min.Y)*mask.Stride:][clip.Min.X-b.Min.X : clip.Max.X-b.Min.X]
+		px := c.rgba.Pix[offset : offset+len(row)*4 : offset+len(row)*4]
+		for xx, m := range row {
+			if m == 0 {
+				continue
 			}
+			k := (a*uint32(m) + 127) / 255
+			p := px[xx*4 : xx*4+4 : xx*4+4]
+			if k == 255 {
+				p[0], p[1], p[2], p[3] = uint8(r), uint8(g), uint8(bl), 255
+				continue
+			}
+			binary.LittleEndian.PutUint32(p, mixPixel(binary.LittleEndian.Uint32(p), rb, ga, k))
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/binary"
 	"image"
 	"image/color"
 	"math"
@@ -1162,6 +1163,7 @@ func (c *Canvas) blendSolid(off int, cover []uint8, r, g, b, a uint32) {
 		return
 	}
 	// An opaque color: the coverage is its alpha, as mixPixelAt blends it
+	rb, ga := r|b<<16, g|255<<16
 	for x, m := range cover {
 		switch m {
 		case 0:
@@ -1169,18 +1171,9 @@ func (c *Canvas) blendSolid(off int, cover []uint8, r, g, b, a uint32) {
 			p := pix[x*4 : x*4+4 : x*4+4]
 			p[0], p[1], p[2], p[3] = uint8(r), uint8(g), uint8(b), 255
 		default:
+			// blend8 on each byte, two at a time (see mixPixel)
 			p := pix[x*4 : x*4+4 : x*4+4]
-			k, ik := uint32(m), 255-uint32(m)
-			v := r*k + uint32(p[0])*ik + 128
-			p[0] = uint8((v + v>>8) >> 8)
-			v = g*k + uint32(p[1])*ik + 128
-			p[1] = uint8((v + v>>8) >> 8)
-			v = b*k + uint32(p[2])*ik + 128
-			p[2] = uint8((v + v>>8) >> 8)
-			if p[3] != 255 {
-				v = 255*k + uint32(p[3])*ik + 128
-				p[3] = uint8((v + v>>8) >> 8)
-			}
+			binary.LittleEndian.PutUint32(p, mixPixel(binary.LittleEndian.Uint32(p), rb, ga, uint32(m)))
 		}
 	}
 }
@@ -1637,21 +1630,81 @@ func (c *Canvas) fillRectF(x, y, w, h float64, col color.RGBA) {
 	for _, cv := range cols {
 		fullA = append(fullA, uint32(a*cv+0.5))
 	}
+	// A column of up to 3 rows has no rows between its edges to speed up
+	if c.state.linear || py1-py0 <= 3 {
+		for py := py0; py < py1; py++ {
+			off := c.rgba.PixOffset(px0, py)
+			cy := 1.0
+			if py == py0 || py == py1-1 {
+				cy = cover(py, y0, y1)
+			}
+			for i, cv := range cols {
+				alpha := fullA[i]
+				if cy != 1 {
+					alpha = uint32(a*cv*cy + 0.5)
+				}
+				if alpha != 0 {
+					c.mixPixelAt(off, r, g, b, alpha)
+				}
+				off += 4
+			}
+		}
+		return
+	}
+	c.fillColumnsRows(px0, py0, py1, y0, y1, cols, fullA, col)
+}
+
+// fillColumnsRows blends the columns of fillRectF row by row: the edge rows
+// by mixPixelAt and the rows between them with the source's part of blend8
+// computed once for each column. A function of its own, to keep the loop of
+// fillRectF for the short columns as it is.
+func (c *Canvas) fillColumnsRows(px0, py0, py1 int, y0, y1 float64, cols []float64, fullA []uint32, col color.RGBA) {
+	r, g, b := uint32(col.R), uint32(col.G), uint32(col.B)
+	a := float64(col.A)
+	cover := func(p int, lo, hi float64) float64 {
+		return max(0, min(float64(p+1), hi)-max(float64(p), lo))
+	}
+	type colBlend struct{ sr, sg, sb, ia, alpha uint32 }
+	var blendBuf [8]colBlend
+	blends := blendBuf[:0]
+	if len(cols) > len(blendBuf) {
+		blends = make([]colBlend, 0, len(cols))
+	}
+	for _, al := range fullA {
+		blends = append(blends, colBlend{r*al + 128, g*al + 128, b*al + 128, 255 - al, al})
+	}
+	pix := c.rgba.Pix
 	for py := py0; py < py1; py++ {
 		off := c.rgba.PixOffset(px0, py)
-		cy := 1.0
 		if py == py0 || py == py1-1 {
-			cy = cover(py, y0, y1)
+			if cy := cover(py, y0, y1); cy != 1 {
+				for _, cv := range cols {
+					if alpha := uint32(a*cv*cy + 0.5); alpha != 0 {
+						c.mixPixelAt(off, r, g, b, alpha)
+					}
+					off += 4
+				}
+				continue
+			}
 		}
-		for i, cv := range cols {
-			alpha := fullA[i]
-			if cy != 1 {
-				alpha = uint32(a*cv*cy + 0.5)
+		row := pix[off : off+len(blends)*4 : off+len(blends)*4]
+		for i, bl := range blends {
+			p := row[i*4 : i*4+4 : i*4+4]
+			switch bl.alpha {
+			case 0:
+			case 255:
+				p[0], p[1], p[2], p[3] = uint8(r), uint8(g), uint8(b), 255
+			default:
+				v := bl.sr + uint32(p[0])*bl.ia
+				p[0] = uint8((v + v>>8) >> 8)
+				v = bl.sg + uint32(p[1])*bl.ia
+				p[1] = uint8((v + v>>8) >> 8)
+				v = bl.sb + uint32(p[2])*bl.ia
+				p[2] = uint8((v + v>>8) >> 8)
+				if p[3] != 255 {
+					p[3] = blend8(uint32(p[3]), 255, bl.alpha)
+				}
 			}
-			if alpha != 0 {
-				c.mixPixelAt(off, r, g, b, alpha)
-			}
-			off += 4
 		}
 	}
 }
